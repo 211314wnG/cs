@@ -1,12 +1,16 @@
 // App.jsx
 // React shell that hosts the imperative Three.js engine and renders all UI
-// (loading screen, menus, HUD) on top of the game canvas. The engine pushes
-// HUD numbers and phase events back through callbacks.
+// (loading screen, menus, HUD, touch controls) on top of the game canvas.
+//
+// Input mode is detected dynamically: using the mouse or keyboard switches to
+// "pc" mode (touch buttons hidden, pointer-lock look); tapping the screen
+// switches to "touch" mode (joystick + fire button shown, drag to look).
 
 import { useEffect, useRef, useState, useCallback } from 'react';
 import { Game } from './engine/Game.js';
 import { isMobile } from './engine/utils.js';
 import HUD from './components/HUD.jsx';
+import Joystick from './components/Joystick.jsx';
 import {
   LoadingOverlay, StartOverlay, PauseOverlay, GameOverOverlay,
 } from './components/Overlays.jsx';
@@ -19,9 +23,7 @@ const EMPTY_HUD = {
 export default function App() {
   const canvasRef = useRef(null);
   const gameRef = useRef(null);
-  const mobile = isMobile();
 
-  // 'loading' | 'ready' | 'playing' | 'paused' | 'gameover'
   const [phase, setPhase] = useState('loading');
   const [load, setLoad] = useState({ progress: 0, text: 'Booting…' });
   const [hud, setHud] = useState(EMPTY_HUD);
@@ -29,8 +31,10 @@ export default function App() {
   const [hurtKey, setHurtKey] = useState(0);
   const [banner, setBanner] = useState(null);
   const [stats, setStats] = useState({ kills: 0, wave: 0 });
+  const [inputMode, setInputMode] = useState(isMobile() ? 'touch' : 'pc');
+  const inputModeRef = useRef(inputMode);
+  inputModeRef.current = inputMode;
 
-  // Handle engine phase events.
   const onPhase = useCallback((type, data) => {
     switch (type) {
       case 'ready': setPhase('ready'); break;
@@ -53,29 +57,40 @@ export default function App() {
 
   // Boot the engine once.
   useEffect(() => {
-    const game = new Game(canvasRef.current, {
-      onHud: setHud,
-      onPhase,
-    });
+    const game = new Game(canvasRef.current, { onHud: setHud, onPhase });
     gameRef.current = game;
     game.init((progress, text) => setLoad({ progress, text }));
     return () => game.dispose();
   }, [onPhase]);
 
+  // Dynamic input-mode detection (mouse/keyboard -> pc, touch -> touch).
+  useEffect(() => {
+    const toMode = (mode) => {
+      if (inputModeRef.current === mode) return;
+      setInputMode(mode);
+      gameRef.current?.setMode(mode);
+    };
+    const onPointer = (e) => toMode(e.pointerType === 'touch' ? 'touch' : 'pc');
+    const onKey = (e) => { if (!e.repeat) toMode('pc'); };
+    window.addEventListener('pointerdown', onPointer);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onPointer);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, []);
+
   const start = useCallback(() => {
-    gameRef.current?.requestStart();
+    gameRef.current?.requestStart(inputModeRef.current);
     setPhase('playing');
   }, []);
 
   const restart = useCallback(() => {
-    gameRef.current?.restart();
+    gameRef.current?.restart(inputModeRef.current);
     setPhase('playing');
   }, []);
 
-  // Mobile touch handlers
-  const fireDown = () => gameRef.current?.touchFire(true);
-  const fireUp = () => gameRef.current?.touchFire(false);
-  const reload = () => gameRef.current?.touchReload();
+  const showTouch = inputMode === 'touch' && phase === 'playing';
 
   return (
     <div className="game-root">
@@ -85,15 +100,21 @@ export default function App() {
         <HUD hud={hud} hitmarker={hitmarker} hurtKey={hurtKey} banner={banner} />
       )}
 
-      {mobile && phase === 'playing' && (
+      {showTouch && (
         <>
-          <div className="touch-fire" onTouchStart={fireDown} onTouchEnd={fireUp}>FIRE</div>
-          <div className="touch-reload" onTouchStart={reload}>R</div>
+          <Joystick onMove={(x, y) => gameRef.current?.setTouchMove(x, y)} />
+          <div
+            className="touch-fire"
+            onPointerDown={() => gameRef.current?.touchFire(true)}
+            onPointerUp={() => gameRef.current?.touchFire(false)}
+            onPointerCancel={() => gameRef.current?.touchFire(false)}
+          >FIRE</div>
+          <div className="touch-reload" onPointerDown={() => gameRef.current?.touchReload()}>R</div>
         </>
       )}
 
       {phase === 'loading' && <LoadingOverlay progress={load.progress} text={load.text} />}
-      {phase === 'ready' && <StartOverlay onStart={start} />}
+      {phase === 'ready' && <StartOverlay onStart={start} mode={inputMode} />}
       {phase === 'paused' && <PauseOverlay onResume={start} />}
       {phase === 'gameover' && <GameOverOverlay stats={stats} onRestart={restart} />}
     </div>

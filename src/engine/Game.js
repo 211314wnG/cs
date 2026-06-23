@@ -10,6 +10,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { SMAAPass } from 'three/addons/postprocessing/SMAAPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 
 import { buildWorld } from './scene.js';
 import { Player } from './player.js';
@@ -27,6 +28,7 @@ export class Game {
     this.onHud = onHud || (() => {});
     this.onPhase = onPhase || (() => {});
     this.lowSpec = isMobile();
+    this.mode = isMobile() ? 'touch' : 'pc';   // control scheme
 
     this.running = false;
     this.started = false;
@@ -66,17 +68,35 @@ export class Game {
     this.colliders = world.colliders;
     this.scene.add(camera);
 
-    await step(0.6, 'Loading audio engine…');
+    await step(0.5, 'Loading audio engine…');
     this.audio = new AudioManager();
     this.effects = new EffectsManager(this.scene, this.audio);
 
-    await step(0.75, 'Assembling weapon…');
+    // --- Download the real models + recorded gunshot ------------------
+    const base = import.meta.env.BASE_URL || './';
+    const url = (p) => base + p;
+    const loader = new GLTFLoader();
+    const loadGLTF = (p) => loader.loadAsync(url(p));
+
+    onProgress(0.55, 'Downloading weapon model (AK47)…');
+    const [gunGltf, muzzleGltf, robotGltf] = await Promise.all([
+      loadGLTF('models/ak47.glb'),
+      loadGLTF('models/muzzle_flash.glb'),
+      loadGLTF('models/RobotExpressive.glb'),
+      this.audio.preloadSample(url('sounds/ak47_shot.wav'), 'gun'),
+    ]);
+    gunGltf.scene.animations = gunGltf.animations;
+
+    await step(0.78, 'Assembling weapon…');
     this.player = new Player(camera, this.canvas, this.colliders);
-    this.weapon = new Weapon(camera, this.effects, this.audio);
+    this.weapon = new Weapon(camera, this.effects, this.audio, {
+      gunScene: gunGltf.scene,
+      muzzleScene: muzzleGltf.scene,
+    });
     this.weapon.onFire = (origin, dir, dmg) => this._resolveShot(origin, dir, dmg);
 
-    await step(0.85, 'Spinning up robot AI…');
-    this.enemies = new EnemyManager(this.scene, this.colliders, this.effects, this.audio);
+    await step(0.88, 'Spinning up robot AI…');
+    this.enemies = new EnemyManager(this.scene, this.colliders, this.effects, this.audio, robotGltf);
     this.enemies.onPlayerDamage = (amt) => this._onPlayerDamage(amt);
 
     await step(0.95, 'Compiling shaders & post-processing…');
@@ -123,6 +143,7 @@ export class Game {
       if (this.player?.isLocked) this.weapon.addSway(e.movementX || 0, e.movementY || 0);
     };
     this._onLockChange = () => {
+      if (this.mode !== 'pc') return;   // touch mode ignores pointer lock
       const locked = this.player.isLocked;
       if (this.started && this.player.alive) {
         this.running = locked;
@@ -137,8 +158,12 @@ export class Game {
     document.addEventListener('pointerlockchange', this._onLockChange);
   }
 
-  /** Called from the React "Start"/"Resume" buttons (a user gesture). */
-  requestStart() {
+  /**
+   * Called from the React "Deploy"/"Resume" buttons (a user gesture).
+   * `mode` is 'pc' or 'touch' and decides the control scheme.
+   */
+  requestStart(mode) {
+    if (mode) this.mode = mode;
     this.audio.init();
     this.audio.resume();
     if (!this.started) {
@@ -148,10 +173,9 @@ export class Game {
       this._betweenWaves = true;
       this._waveDelay = 1.2;
     }
-    if (this.lowSpec) {
-      // Pointer lock is unavailable on touch devices — run directly and use
-      // the virtual joystick + drag-look bound below.
-      this._bindTouch();
+    if (this.mode === 'touch') {
+      // No pointer lock on touch — run directly; look via drag, move via joystick.
+      this._bindTouchLook();
       this.running = true;
       this.onPhase('resumed');
     } else {
@@ -159,44 +183,41 @@ export class Game {
     }
   }
 
-  // ---- Mobile touch controls -----------------------------------------
-  _bindTouch() {
+  /** Switch control scheme on the fly (React detects mouse/keyboard vs touch). */
+  setMode(mode) {
+    if (mode === this.mode) return;
+    this.mode = mode;
+    if (!this.started) return;
+    if (mode === 'touch') {
+      this._bindTouchLook();
+      if (this.player.isLocked) this.player.unlock();
+      this.running = this.player.alive;
+    }
+    // switching to 'pc' mid-game keeps running; the user can click to pointer-lock
+  }
+
+  // ---- Touch drag-look (movement comes from the DOM joystick) --------
+  _bindTouchLook() {
     if (this._touchBound) return;
     this._touchBound = true;
-    this._yaw = 0; this._pitch = 0;
-    this._joyId = null; this._joyOrigin = { x: 0, y: 0 };
+    this._yaw = this.camera.rotation.y; this._pitch = 0;
     this._lookId = null; this._lookPrev = { x: 0, y: 0 };
 
-    const half = () => window.innerWidth / 2;
     const onStart = (e) => {
-      for (const t of e.changedTouches) {
-        if (t.clientX < half() && this._joyId === null) {
-          this._joyId = t.identifier; this._joyOrigin = { x: t.clientX, y: t.clientY };
-        } else if (this._lookId === null) {
-          this._lookId = t.identifier; this._lookPrev = { x: t.clientX, y: t.clientY };
-        }
-      }
+      if (this._lookId !== null) return;
+      const t = e.changedTouches[0];
+      this._lookId = t.identifier; this._lookPrev = { x: t.clientX, y: t.clientY };
     };
     const onMove = (e) => {
       for (const t of e.changedTouches) {
-        if (t.identifier === this._joyId) {
-          const dx = t.clientX - this._joyOrigin.x, dy = t.clientY - this._joyOrigin.y;
-          this.player.keys.f = dy < -18; this.player.keys.b = dy > 18;
-          this.player.keys.l = dx < -18; this.player.keys.r = dx > 18;
-        } else if (t.identifier === this._lookId) {
-          this._yaw -= (t.clientX - this._lookPrev.x) * 0.005;
-          this._pitch = clamp(this._pitch - (t.clientY - this._lookPrev.y) * 0.005, -1.4, 1.4);
-          this._lookPrev = { x: t.clientX, y: t.clientY };
-        }
+        if (t.identifier !== this._lookId) continue;
+        this._yaw -= (t.clientX - this._lookPrev.x) * 0.005;
+        this._pitch = clamp(this._pitch - (t.clientY - this._lookPrev.y) * 0.005, -1.4, 1.4);
+        this._lookPrev = { x: t.clientX, y: t.clientY };
       }
     };
     const onEnd = (e) => {
-      for (const t of e.changedTouches) {
-        if (t.identifier === this._joyId) {
-          this._joyId = null;
-          this.player.keys.f = this.player.keys.b = this.player.keys.l = this.player.keys.r = false;
-        } else if (t.identifier === this._lookId) this._lookId = null;
-      }
+      for (const t of e.changedTouches) if (t.identifier === this._lookId) this._lookId = null;
     };
     this.canvas.addEventListener('touchstart', onStart, { passive: true });
     this.canvas.addEventListener('touchmove', onMove, { passive: true });
@@ -204,9 +225,10 @@ export class Game {
     this.canvas.addEventListener('touchcancel', onEnd, { passive: true });
   }
 
-  // mobile touch helpers
+  // touch UI helpers (called by the React joystick / buttons)
   touchFire(down) { this._firing = down; }
   touchReload() { this.weapon?.reload(); }
+  setTouchMove(x, y) { if (this.player) { this.player.touchMove.x = x; this.player.touchMove.y = y; } }
 
   // ------------------------------------------------------------------
   // Combat resolution: raycast the world + robots, apply damage & FX.
@@ -287,8 +309,8 @@ export class Game {
     const dt = Math.min(this._clock.getDelta(), 0.05);
 
     if (this.running && this.player.alive) {
-      // mobile look (desktop uses PointerLockControls)
-      if (this.lowSpec && this._touchBound) {
+      // touch look (PC uses PointerLockControls)
+      if (this.mode === 'touch' && this._touchBound) {
         this.camera.rotation.order = 'YXZ';
         this.camera.rotation.y = this._yaw;
         this.camera.rotation.x = this._pitch;
@@ -338,7 +360,8 @@ export class Game {
     });
   }
 
-  restart() {
+  restart(mode) {
+    if (mode) this.mode = mode;
     this.enemies.clear();
     this.player.reset();
     this.weapon.reset();
@@ -347,9 +370,15 @@ export class Game {
     this._betweenWaves = true;
     this._waveDelay = 1.0;
     this.started = true;
-    this.running = true;
     this._emitHud();
-    this.player.lock();
+    if (this.mode === 'touch') {
+      this._bindTouchLook();
+      this.running = true;
+      this.onPhase('resumed');
+    } else {
+      this.running = true;
+      this.player.lock();
+    }
   }
 
   _resize() {

@@ -83,6 +83,15 @@ export class EffectsManager {
     this.sparks(position, dir, 6, 0xffe08a, 0.6);
   }
 
+  /** A short-lived point light only (visual flash mesh handled elsewhere). */
+  flashLight(position, scale = 1) {
+    const light = new THREE.PointLight(0xffb24d, 4 * scale, 9, 2);
+    light.position.copy(position);
+    this.scene.add(light);
+    this._flashes.push({ spr: null, light, life: 0.06, max: 0.06 });
+    this.sparks(position, null, 5, 0xffe08a, 0.5);
+  }
+
   /** Impact spark burst. */
   sparks(position, normal, count = 12, color = 0xffd27a, power = 1) {
     const pos = new Float32Array(count * 3);

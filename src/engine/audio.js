@@ -11,10 +11,14 @@ export class AudioManager {
     this.reverb = null;
     this.enabled = true;
     this._noiseBuffer = null;
+    this._samples = {};   // name -> decoded AudioBuffer (real recorded SFX)
   }
 
-  /** Must be called from a user gesture (browsers block autoplay otherwise). */
-  init() {
+  /**
+   * Create the AudioContext. May be called during the loading screen (before a
+   * user gesture) — the context starts suspended and is resumed on `resume()`.
+   */
+  _ensureContext() {
     if (this.ctx) return;
     const AC = window.AudioContext || window.webkitAudioContext;
     this.ctx = new AC();
@@ -33,8 +37,39 @@ export class AudioManager {
     this._noiseBuffer = this._makeNoise(1.0);
   }
 
+  /** Must be called from a user gesture to actually start audio output. */
+  init() { this._ensureContext(); }
+
   resume() {
     if (this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+  }
+
+  /** Fetch + decode a real recorded sound file (e.g. ak47_shot.wav). */
+  async preloadSample(url, name) {
+    this._ensureContext();
+    try {
+      const res = await fetch(url);
+      const arr = await res.arrayBuffer();
+      this._samples[name] = await this.ctx.decodeAudioData(arr);
+    } catch (e) {
+      console.warn('audio sample failed:', name, e);
+    }
+  }
+
+  /** Play a decoded sample through master (+optional reverb), with gain/pitch. */
+  _playSample(name, { gain = 1, rate = 1, reverb = true } = {}) {
+    const buf = this._samples[name];
+    if (!buf) return false;
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.value = rate;
+    const g = this.ctx.createGain();
+    g.gain.value = gain;
+    src.connect(g);
+    g.connect(this.master);
+    if (reverb) g.connect(this._reverbSend);
+    src.start();
+    return true;
   }
 
   setVolume(v) {
@@ -79,6 +114,8 @@ export class AudioManager {
   /** Player rifle shot: punchy low body + bright crack + reverb tail. */
   gunshot() {
     if (!this.ctx || !this.enabled) return;
+    // Prefer the real recorded AK47 sample when available.
+    if (this._playSample('gun', { gain: 0.9, rate: 0.97 + Math.random() * 0.06 })) return;
     const now = this.ctx.currentTime;
 
     // Low-end "thump"
@@ -109,8 +146,11 @@ export class AudioManager {
   /** Enemy rifle shot, attenuated and slightly detuned by distance. */
   enemyShot(distance = 10) {
     if (!this.ctx || !this.enabled) return;
+    const g0 = this._distanceGain(distance);
+    // Real sample, attenuated by distance and pitched down a touch.
+    if (this._playSample('gun', { gain: 0.55 * g0, rate: 0.82 })) return;
     const now = this.ctx.currentTime;
-    const g = this._distanceGain(distance);
+    const g = g0;
     const src = this._noiseSource();
     const bp = this.ctx.createBiquadFilter();
     bp.type = 'bandpass';

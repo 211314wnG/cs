@@ -1,153 +1,124 @@
 // enemy.js
-// Robot enemies + their manager. Each robot is a procedurally-built tactical
-// mech that steers toward the player (with separation & obstacle avoidance),
-// stops at range to shoot tracers, takes localised damage (head x2), and
-// explodes on death. Robot bodies are pooled and recycled between waves.
+// Robot enemies built from a REAL downloaded model: three.js "RobotExpressive"
+// (CC0). Each robot is a cloned, skinned, animated mech (Walking / Running /
+// Death clips) that steers toward the player with separation + obstacle
+// avoidance, stops at range to shoot tracers from an attached rifle, takes
+// localised damage via cheap invisible hitboxes (head x2), and plays its Death
+// animation before being recycled. Robot instances are pooled across waves.
 
 import * as THREE from 'three';
-import { makeMetalTextures, randRange, randInt, clamp } from './utils.js';
+import { clone as cloneSkeleton } from 'three/addons/utils/SkeletonUtils.js';
+import { randRange, randInt, clamp } from './utils.js';
 import { ARENA_SIZE } from './scene.js';
 
-const UP = new THREE.Vector3(0, 1, 0);
-
-// Shared materials / geometry (built once) so spawning is cheap.
-let SHARED = null;
-function shared() {
-  if (SHARED) return SHARED;
-  const armor = makeMetalTextures('#454b54');
-  SHARED = {
-    body: new THREE.MeshStandardMaterial({
-      map: armor.map, roughnessMap: armor.roughnessMap,
-      color: 0x565d68, metalness: 0.9, roughness: 0.4, envMapIntensity: 1.1,
-    }),
-    dark: new THREE.MeshStandardMaterial({ color: 0x23262b, metalness: 0.7, roughness: 0.5 }),
-    joint: new THREE.MeshStandardMaterial({ color: 0x1b1d21, metalness: 0.5, roughness: 0.7 }),
-    eye: new THREE.MeshBasicMaterial({ color: 0xff3b2f, toneMapped: false }),
-    gun: new THREE.MeshStandardMaterial({ color: 0x2a2c30, metalness: 0.85, roughness: 0.4 }),
-  };
-  return SHARED;
-}
+const TARGET_HEIGHT = 1.9;  // metres tall
 
 class Robot {
-  constructor() {
+  constructor(gltf) {
     this.group = new THREE.Group();
-    this.hitMeshes = [];
-    this._build();
-    this.reset(0, 1, 1);
-  }
 
-  _build() {
-    const S = shared();
-    const g = this.group;
-    const mk = (geo, mat, x, y, z, head = false) => {
-      const m = new THREE.Mesh(geo, mat);
-      m.position.set(x, y, z);
-      m.castShadow = true;
-      m.userData.robot = this;
-      m.userData.head = head;
-      this.hitMeshes.push(m);
-      return m;
+    // --- model (cloned so skinned meshes are independent) ---
+    this.root = cloneSkeleton(gltf.scene);
+    this.group.add(this.root);
+    this.root.traverse((c) => { if (c.isMesh) { c.castShadow = true; c.frustumCulled = true; } });
+
+    // auto-scale to a consistent height and stand feet on the ground
+    let box = new THREE.Box3().setFromObject(this.root);
+    const size = box.getSize(new THREE.Vector3());
+    const s = TARGET_HEIGHT / size.y;
+    this.root.scale.setScalar(s);
+    box = new THREE.Box3().setFromObject(this.root);
+    this.root.position.y -= box.min.y;
+    this.height = TARGET_HEIGHT;
+
+    // --- animations (look up by name with index fallback) ---
+    this.mixer = new THREE.AnimationMixer(this.root);
+    const byName = (n) => gltf.animations.find((a) => a.name === n);
+    const clips = {
+      idle: byName('Idle') || gltf.animations[0],
+      walk: byName('Walking') || gltf.animations[0],
+      run: byName('Running') || byName('Walking'),
+      death: byName('Death'),
+      punch: byName('Punch'),
     };
+    this.actions = {};
+    for (const k in clips) if (clips[k]) this.actions[k] = this.mixer.clipAction(clips[k]);
+    this._current = null;
 
-    // torso
-    const torso = mk(new THREE.BoxGeometry(0.62, 0.7, 0.36), S.body, 0, 1.15, 0);
-    g.add(torso);
-    // chest core (glowing)
-    const core = new THREE.Mesh(new THREE.CircleGeometry(0.07, 16), S.eye);
-    core.position.set(0, 1.2, 0.19);
-    g.add(core);
-    // pelvis
-    g.add(mk(new THREE.BoxGeometry(0.5, 0.28, 0.3), S.dark, 0, 0.78, 0));
-    // head
-    const head = mk(new THREE.BoxGeometry(0.3, 0.3, 0.32), S.body, 0, 1.66, 0, true);
-    g.add(head);
-    const visor = new THREE.Mesh(new THREE.BoxGeometry(0.26, 0.08, 0.02), S.eye);
-    visor.position.set(0, 1.68, 0.17);
-    g.add(visor);
-    // shoulders
-    g.add(mk(new THREE.SphereGeometry(0.14, 10, 10), S.joint, -0.4, 1.42, 0));
-    g.add(mk(new THREE.SphereGeometry(0.14, 10, 10), S.joint, 0.4, 1.42, 0));
-
-    // left arm (free)
-    this.armL = new THREE.Group();
-    this.armL.position.set(-0.4, 1.42, 0);
-    const upperL = mk(new THREE.BoxGeometry(0.14, 0.4, 0.14), S.body, 0, -0.2, 0);
-    this.armL.add(upperL);
-    this.armL.add(mk(new THREE.BoxGeometry(0.12, 0.34, 0.12), S.dark, 0, -0.5, 0.04));
-    g.add(this.armL);
-
-    // right arm holds the rifle
-    this.armR = new THREE.Group();
-    this.armR.position.set(0.4, 1.42, 0);
-    this.armR.add(mk(new THREE.BoxGeometry(0.14, 0.4, 0.14), S.body, 0, -0.2, 0.05));
+    // --- attached rifle (so the robot is visibly armed) ---
+    const gunMat = new THREE.MeshStandardMaterial({ color: 0x26282d, metalness: 0.85, roughness: 0.4 });
     const rifle = new THREE.Group();
-    rifle.position.set(0, -0.38, 0.18);
-    rifle.add(new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.1, 0.5), S.gun));
-    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.3, 10), S.gun);
-    barrel.rotation.x = Math.PI / 2; barrel.position.set(0, 0.02, 0.34);
-    rifle.add(barrel);
-    const mag = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.16, 0.07), S.dark);
-    mag.position.set(0, -0.1, 0.02);
-    rifle.add(mag);
+    const rbody = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.12, 0.5), gunMat);
+    const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.35, 10), gunMat);
+    barrel.rotation.x = Math.PI / 2; barrel.position.z = 0.4;
+    const rmag = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.18, 0.08), gunMat);
+    rmag.position.set(0, -0.13, 0.05);
+    rifle.add(rbody, barrel, rmag);
+    rifle.position.set(0.22, this.height * 0.62, 0.18);
+    this.group.add(rifle);
     this.muzzle = new THREE.Object3D();
-    this.muzzle.position.set(0, 0.02, 0.5);
+    this.muzzle.position.set(0, 0.02, 0.58);
     rifle.add(this.muzzle);
-    this.armR.add(rifle);
-    g.add(this.armR);
 
-    // legs (pivot at hip)
-    this.legL = new THREE.Group();
-    this.legL.position.set(-0.16, 0.78, 0);
-    this.legL.add(mk(new THREE.BoxGeometry(0.18, 0.42, 0.18), S.body, 0, -0.22, 0));
-    this.legL.add(mk(new THREE.BoxGeometry(0.16, 0.4, 0.16), S.dark, 0, -0.6, 0.02));
-    this.legL.add(mk(new THREE.BoxGeometry(0.2, 0.1, 0.3), S.dark, 0, -0.82, 0.05));
-    g.add(this.legL);
+    // --- invisible hitboxes for cheap, reliable raycasting ---
+    const hbMat = new THREE.MeshBasicMaterial({ visible: false });
+    this.bodyHit = new THREE.Mesh(new THREE.BoxGeometry(0.7, this.height * 0.62, 0.5), hbMat);
+    this.bodyHit.position.y = this.height * 0.42;
+    this.headHit = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.4, 0.42), hbMat);
+    this.headHit.position.y = this.height * 0.88;
+    for (const h of [this.bodyHit, this.headHit]) { h.userData.robot = this; this.group.add(h); }
+    this.headHit.userData.head = true;
+    this.hitMeshes = [this.bodyHit, this.headHit];
 
-    this.legR = new THREE.Group();
-    this.legR.position.set(0.16, 0.78, 0);
-    this.legR.add(mk(new THREE.BoxGeometry(0.18, 0.42, 0.18), S.body, 0, -0.22, 0));
-    this.legR.add(mk(new THREE.BoxGeometry(0.16, 0.4, 0.16), S.dark, 0, -0.6, 0.02));
-    this.legR.add(mk(new THREE.BoxGeometry(0.2, 0.1, 0.3), S.dark, 0, -0.82, 0.05));
-    g.add(this.legR);
-
-    // hold the right arm forward in a shooting pose
-    this.armR.rotation.x = -1.3;
-    this.armL.rotation.x = -0.9;
-
-    // floating health bar
+    // --- floating health bar ---
     this._barBg = new THREE.Sprite(new THREE.SpriteMaterial({ color: 0x000000, depthTest: false, transparent: true, opacity: 0.6 }));
-    this._barBg.position.set(0, 2.1, 0);
+    this._barBg.position.set(0, this.height + 0.25, 0);
     this._barBg.scale.set(0.9, 0.1, 1);
     this._barBg.renderOrder = 999;
-    g.add(this._barBg);
     this._bar = new THREE.Sprite(new THREE.SpriteMaterial({ color: 0xff3b34, depthTest: false }));
-    this._bar.position.set(0, 2.1, 0.001);
+    this._bar.position.set(0, this.height + 0.25, 0.001);
     this._bar.scale.set(0.86, 0.07, 1);
     this._bar.renderOrder = 1000;
-    g.add(this._bar);
+    this.group.add(this._barBg, this._bar);
+
+    this.reset(2.4, 60, 0.6);
+  }
+
+  _play(name, fade = 0.25) {
+    const act = this.actions[name];
+    if (!act || this._current === act) return;
+    act.reset();
+    act.enabled = true;
+    act.setEffectiveWeight(1);
+    if (name === 'death') { act.setLoop(THREE.LoopOnce); act.clampWhenFinished = true; }
+    else act.setLoop(THREE.LoopRepeat);
+    if (this._current) this._current.crossFadeTo(act, fade, false);
+    act.play();
+    this._current = act;
   }
 
   reset(speed, hp, fireRate) {
     this.maxHealth = hp;
     this.health = hp;
     this.speed = speed;
-    this.fireRate = fireRate;       // shots per second base
-    this.state = 'approach';        // approach | attack | dead
+    this.fireRate = fireRate;
+    this.state = 'approach';
     this.alive = true;
-    this._fireTimer = randRange(0.5, 1.5);
-    this._walk = randRange(0, Math.PI * 2);
+    this._fireTimer = randRange(0.6, 1.6);
     this._footPhase = 0;
     this._deadT = 0;
     this.attackRange = randRange(12, 18);
     this.group.visible = true;
     this.group.scale.setScalar(1);
-    this.group.rotation.z = 0;
+    this.bodyHit.userData.dead = false;
+    this._current = null;
+    for (const k in this.actions) this.actions[k].stop();
+    this._play('walk', 0);
   }
 
-  setHealthBarFacing(camera) {
+  setHealthBar() {
     const ratio = clamp(this.health / this.maxHealth, 0, 1);
     this._bar.scale.x = 0.86 * ratio;
-    // sprites always face camera automatically; shift fill to left-align
     this._bar.position.x = -(0.86 - this._bar.scale.x) / 2;
     const show = this.alive && ratio < 0.999;
     this._bar.visible = show;
@@ -156,27 +127,24 @@ class Robot {
 }
 
 export class EnemyManager {
-  constructor(scene, colliders, effects, audio) {
+  constructor(scene, colliders, effects, audio, gltf) {
     this.scene = scene;
     this.colliders = colliders;
     this.effects = effects;
     this.audio = audio;
+    this.gltf = gltf;
     this.robots = [];
     this._pool = [];
     this._ray = new THREE.Raycaster();
-    this.onPlayerDamage = null;     // (amount) => void
+    this.onPlayerDamage = null;
   }
 
-  get aliveCount() { return this.robots.filter(r => r.alive).length; }
-  get count() { return this.robots.length; }
+  get aliveCount() { return this.robots.filter((r) => r.alive).length; }
 
   _obtain() {
-    let r = this._pool.pop();
-    if (!r) r = new Robot();
-    return r;
+    return this._pool.pop() || new Robot(this.gltf);
   }
 
-  /** Spawn `n` robots around the arena edge with given stats. */
   spawn(n, { speed, hp, fireRate }) {
     for (let i = 0; i < n; i++) {
       const r = this._obtain();
@@ -189,7 +157,6 @@ export class EnemyManager {
     }
   }
 
-  /** Raycast for the player's weapon. Returns nearest {point, robot, head, distance}. */
   raycast(origin, dir, maxDist) {
     this._ray.set(origin, dir);
     this._ray.far = maxDist;
@@ -198,7 +165,7 @@ export class EnemyManager {
     const hits = this._ray.intersectObjects(meshes, false);
     if (!hits.length) return null;
     const h = hits[0];
-    return { point: h.point, robot: h.object.userData.robot, head: h.object.userData.head, distance: h.distance };
+    return { point: h.point, robot: h.object.userData.robot, head: !!h.object.userData.head, distance: h.distance };
   }
 
   damage(robot, amount, head) {
@@ -211,10 +178,12 @@ export class EnemyManager {
     robot.alive = false;
     robot.state = 'dead';
     robot.health = 0;
-    robot._deadT = 1.2;
+    robot._play('death', 0.15);
+    const deathDur = robot.actions.death ? robot.actions.death.getClip().duration : 1.0;
+    robot._deadT = deathDur + 0.6;
     const pos = robot.group.position.clone();
-    pos.y = 1.1;
-    this.effects.explosion(pos, 1.1);
+    pos.y = 1.0;
+    this.effects.explosion(pos, 1.0);
   }
 
   update(dt, playerPos, playerAlive) {
@@ -223,27 +192,26 @@ export class EnemyManager {
 
     for (let i = this.robots.length - 1; i >= 0; i--) {
       const r = this.robots[i];
+      r.mixer.update(dt);
       const g = r.group;
 
       if (r.state === 'dead') {
-        // sink & shrink, then recycle
         r._deadT -= dt;
-        g.position.y -= dt * 0.8;
-        g.scale.multiplyScalar(Math.max(0, 1 - dt * 1.6));
-        g.rotation.z += dt * 1.5;
         if (r._deadT <= 0) {
           this.scene.remove(g);
           this._pool.push(r);
           this.robots.splice(i, 1);
+        } else {
+          r.setHealthBar();
         }
         continue;
       }
 
-      toPlayer.copy(playerPos).setY(0).sub(new THREE.Vector3(g.position.x, 0, g.position.z));
+      toPlayer.set(playerPos.x - g.position.x, 0, playerPos.z - g.position.z);
       const distToPlayer = toPlayer.length();
       toPlayer.normalize();
 
-      // separation from nearby robots
+      // separation from neighbours
       sep.set(0, 0, 0);
       for (const o of this.robots) {
         if (o === r || !o.alive) continue;
@@ -259,8 +227,7 @@ export class EnemyManager {
       const inRange = distToPlayer <= r.attackRange;
       r.state = inRange ? 'attack' : 'approach';
 
-      // movement
-      let moved = false;
+      let moving = false;
       if (!inRange && playerAlive) {
         const step = r.speed * dt;
         const dirx = toPlayer.x + sep.x * 0.6;
@@ -270,35 +237,27 @@ export class EnemyManager {
         const nz = g.position.z + (dirz / len) * step;
         if (!this._blocked(nx, g.position.z)) g.position.x = nx;
         if (!this._blocked(g.position.x, nz)) g.position.z = nz;
-        moved = true;
+        moving = true;
       } else if (sep.lengthSq() > 0.01) {
-        // shuffle apart while attacking so they don't stack
-        g.position.x += sep.x * dt * 0.6;
-        g.position.z += sep.z * dt * 0.6;
+        g.position.x += sep.x * dt * 0.5;
+        g.position.z += sep.z * dt * 0.5;
       }
       g.position.x = clamp(g.position.x, -ARENA_SIZE + 1, ARENA_SIZE - 1);
       g.position.z = clamp(g.position.z, -ARENA_SIZE + 1, ARENA_SIZE - 1);
 
-      // face the player (yaw)
-      const yaw = Math.atan2(toPlayer.x, toPlayer.z);
-      g.rotation.y = yaw;
+      // face the player
+      g.rotation.y = Math.atan2(toPlayer.x, toPlayer.z);
 
-      // walk animation
-      if (moved) {
-        r._walk += dt * 7 * (r.speed / 3);
-        const sw = Math.sin(r._walk) * 0.5;
-        r.legL.rotation.x = sw;
-        r.legR.rotation.x = -sw;
-        r.armL.rotation.x = -0.9 - Math.cos(r._walk) * 0.2;
-        // footstep audio (throttled, near only)
-        r._footPhase += dt * 7 * (r.speed / 3);
+      // locomotion animation
+      if (moving) {
+        r._play(r.speed > 4 ? 'run' : 'walk', 0.2);
+        r._footPhase += dt * (r.speed > 4 ? 8 : 6);
         if (r._footPhase > Math.PI) {
           r._footPhase -= Math.PI;
           if (distToPlayer < 22 && Math.random() < 0.5) this.audio?.footstep(distToPlayer);
         }
       } else {
-        r.legL.rotation.x *= 0.85;
-        r.legR.rotation.x *= 0.85;
+        r._play('idle', 0.25);
       }
 
       // shooting
@@ -310,7 +269,7 @@ export class EnemyManager {
         }
       }
 
-      r.setHealthBarFacing();
+      r.setHealthBar();
     }
   }
 
@@ -319,7 +278,6 @@ export class EnemyManager {
     robot.muzzle.getWorldPosition(origin);
     this.effects.muzzleFlash(origin, null, 0.6);
 
-    // tracer toward the player's chest with some spread
     const target = playerPos.clone();
     target.y -= 0.2;
     target.x += randRange(-1, 1) * (dist * 0.03);
@@ -328,7 +286,6 @@ export class EnemyManager {
     this.effects.tracer(origin, target, 0xff6a3a);
     this.audio?.enemyShot(dist);
 
-    // hit chance falls off with distance
     const hitChance = clamp(0.55 - dist * 0.012, 0.08, 0.5);
     if (Math.random() < hitChance && this.onPlayerDamage) {
       this.onPlayerDamage(randInt(5, 11));

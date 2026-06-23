@@ -13,26 +13,46 @@ export function LoadingOverlay({ progress, text }) {
   );
 }
 
-const Controls = () => (
-  <div className="controls">
-    <kbd>W A S D</kbd><span>Move</span>
-    <kbd>Mouse</kbd><span>Look</span>
-    <kbd>L-Click</kbd><span>Fire (hold for auto)</span>
-    <kbd>R</kbd><span>Reload</span>
-    <kbd>Shift</kbd><span>Sprint</span>
-    <kbd>Esc</kbd><span>Pause</span>
+const Controls = ({ mode }) => (
+  mode === 'touch' ? (
+    <div className="controls">
+      <kbd>L-Stick</kbd><span>Move</span>
+      <kbd>Drag</kbd><span>Look</span>
+      <kbd>FIRE</kbd><span>Shoot (hold for auto)</span>
+      <kbd>R</kbd><span>Reload</span>
+    </div>
+  ) : (
+    <div className="controls">
+      <kbd>W A S D</kbd><span>Move</span>
+      <kbd>Mouse</kbd><span>Look</span>
+      <kbd>L-Click</kbd><span>Fire (hold for auto)</span>
+      <kbd>R</kbd><span>Reload</span>
+      <kbd>Shift</kbd><span>Sprint</span>
+      <kbd>Esc</kbd><span>Pause</span>
+    </div>
+  )
+);
+
+const Credits = () => (
+  <div className="credits">
+    Models: “Ak47” by kursat_sokmen (CC BY 4.0) · “RobotExpressive” (CC0, three.js) · SFX from three-fps (MIT)
   </div>
 );
 
-export function StartOverlay({ onStart }) {
+export function StartOverlay({ onStart, mode }) {
   return (
     <div className="overlay">
       <div className="panel">
         <div className="title"><span className="c">CS</span> · ROBOT SHOOTER</div>
         <div className="subtitle">Survive the robot waves</div>
-        <Controls />
+        <Controls mode={mode} />
         <button className="btn" onClick={onStart}>Deploy</button>
-        <div className="hint">Click to lock the mouse — press Esc to release it.</div>
+        <div className="hint">
+          {mode === 'touch'
+            ? 'Left stick to move, drag the right side to aim, FIRE to shoot.'
+            : 'Click to lock the mouse — press Esc to release it.'}
+        </div>
+        <Credits />
       </div>
     </div>
   );

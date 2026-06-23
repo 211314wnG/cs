@@ -23,6 +23,7 @@ export class Player {
     this.alive = true;
 
     this.keys = { f: false, b: false, l: false, r: false, sprint: false };
+    this.touchMove = { x: 0, y: 0 };   // analog joystick: y forward, x strafe
     this._bob = 0;
     this._bobActive = 0;
 
@@ -84,9 +85,9 @@ export class Player {
     const speed = this.keys.sprint ? 9.5 : 6.0;
     const accel = 60, friction = 10;
 
-    // desired direction in camera space
-    const forward = (this.keys.f ? 1 : 0) - (this.keys.b ? 1 : 0);
-    const strafe = (this.keys.r ? 1 : 0) - (this.keys.l ? 1 : 0);
+    // desired direction in camera space (keyboard OR analog joystick)
+    const forward = clamp((this.keys.f ? 1 : 0) - (this.keys.b ? 1 : 0) + this.touchMove.y, -1, 1);
+    const strafe = clamp((this.keys.r ? 1 : 0) - (this.keys.l ? 1 : 0) + this.touchMove.x, -1, 1);
 
     const dir = new THREE.Vector3();
     const fwd = new THREE.Vector3();
